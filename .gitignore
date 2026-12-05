@@ -2,5 +2,6 @@ myfs
 myfs.exe
 *.o
 *.disk
+*.dsk
 .DS_Store
 __MACOSX/

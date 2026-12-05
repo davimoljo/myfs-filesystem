@@ -15,16 +15,200 @@
 #include "inode.h"
 #include "util.h"
 
-//Declaracoes globais
-//...
-//...
+#include <string.h>
 
+/* ============================================================
+ * CONTRATO DO GRUPO — decisões de projeto do myFS
+ * (só alterar combinando com o grupo)
+ *
+ * LAYOUT DO DISCO
+ *   setor 0       : superbloco
+ *   setor 1       : não usado (API fixa i-nodes a partir do setor 2)
+ *   setores 2-33  : 256 i-nodes (8 por setor)
+ *   setores 34..  : bitmap de blocos (1 bit por bloco, 0 = livre)
+ *   depois        : blocos de dados
+ *
+ * REGRAS
+ *   - Endereço de bloco guardado no i-node = setor inicial do bloco
+ *     (0 significa "sem bloco" para a API).
+ *   - Todo i-node em uso tem pelo menos 1 bloco (arquivo novo e
+ *     diretório raiz já nascem com 1 bloco). Assim a API
+ *     inodeFindFreeInode funciona corretamente.
+ *   - Diretório raiz = i-node 1, tipo FILETYPE_DIR.
+ *   - Entrada de diretório = 256 bytes: 4 bytes de inumber +
+ *     252 bytes de nome (máx. 251 caracteres + '\0').
+ *     2 entradas por setor. inumber 0 = entrada vazia.
+ *   - refCount: criar = 1, Link +1, Unlink -1; em 0 libera tudo.
+ *   - fd = posição na tabela + 1 (VFS começa fds em 1).
+ *   - Quem altera um i-node chama inodeSave na hora.
+ *   - Funções auxiliares são static e retornam -1 em erro.
+ *   - Em memória fica só o superbloco; bitmap é lido/gravado direto.
+ * ============================================================ */
+
+#define MYFS_MAGIC         0x4D594653  // "MYFS": assinatura do disco
+#define MYFS_NUM_INODES    256
+#define MYFS_ROOT_INODE    1
+#define MYFS_DIRENTRY_SIZE 256
+#define MYFS_MAX_NAME      251
+#define MYFS_SUPERBLOCK_SECTOR 0
+
+//Superbloco: copia em memoria do setor 0.
+//No disco, cada campo ocupa 4 bytes, gravados nesta mesma ordem.
+typedef struct {
+	unsigned int magic;           // MYFS_MAGIC se o disco e' do myFS
+	unsigned int blockSize;       // tamanho do bloco em bytes
+	unsigned int sectorsPerBlock; // blockSize / DISK_SECTORDATASIZE
+	unsigned int numInodes;       // MYFS_NUM_INODES
+	unsigned int bitmapStart;     // primeiro setor do bitmap
+	unsigned int bitmapSectors;   // quantos setores o bitmap ocupa
+	unsigned int dataStart;       // primeiro setor do bloco de dados 0
+	unsigned int numBlocks;       // total de blocos de dados
+} SuperBlock;
+
+//Uma posicao da tabela de arquivos abertos (fd = posicao + 1)
+typedef struct {
+	int used;              // 0 = livre, 1 = em uso
+	int isDir;             // 1 se aberto com myFSOpenDir
+	Disk *disk;
+	Inode *inode;
+	unsigned int cursor;   // posicao atual de leitura/escrita
+} FileDesc;
+
+//Declaracoes globais
+static SuperBlock sb;             // superbloco do disco montado
+static FileDesc fdTable[MAX_FDS]; // tabela de arquivos abertos
+static FSInfo myFSInfo;           // registro do myFS no VFS
+
+/* ===================== PARTE A — AUXILIARES ===================== */
+
+#define BITS_PER_SECTOR (DISK_SECTORDATASIZE * 8)  // 4096 blocos por setor de bitmap
+
+//Grava o superbloco (variavel sb) no setor 0, 4 bytes por campo.
+//Retorna 0 se ok ou -1 em erro.
+static int sbSave (Disk *d) {
+	unsigned char sector[DISK_SECTORDATASIZE];
+	memset (sector, 0, DISK_SECTORDATASIZE);
+	ul2char (sb.magic,           &sector[0]);
+	ul2char (sb.blockSize,       &sector[4]);
+	ul2char (sb.sectorsPerBlock, &sector[8]);
+	ul2char (sb.numInodes,       &sector[12]);
+	ul2char (sb.bitmapStart,     &sector[16]);
+	ul2char (sb.bitmapSectors,   &sector[20]);
+	ul2char (sb.dataStart,       &sector[24]);
+	ul2char (sb.numBlocks,       &sector[28]);
+	return diskWriteSector (d, MYFS_SUPERBLOCK_SECTOR, sector);
+}
+
+//Le o superbloco do setor 0 para a variavel sb (o inverso de sbSave).
+//Retorna 0 se ok ou -1 em erro.
+static int sbLoad (Disk *d) {
+	unsigned char sector[DISK_SECTORDATASIZE];
+	if (diskReadSector (d, MYFS_SUPERBLOCK_SECTOR, sector) < 0) return -1;
+	char2ul (&sector[0],  &sb.magic);
+	char2ul (&sector[4],  &sb.blockSize);
+	char2ul (&sector[8],  &sb.sectorsPerBlock);
+	char2ul (&sector[12], &sb.numInodes);
+	char2ul (&sector[16], &sb.bitmapStart);
+	char2ul (&sector[20], &sb.bitmapSectors);
+	char2ul (&sector[24], &sb.dataStart);
+	char2ul (&sector[28], &sb.numBlocks);
+	return 0;
+}
+
+//Grava zeros em todos os setores de um bloco. Retorna 0 ou -1.
+static int zeroBlock (Disk *d, unsigned int blockAddr) {
+	unsigned char zeros[DISK_SECTORDATASIZE];
+	memset (zeros, 0, DISK_SECTORDATASIZE);
+	for (unsigned int i = 0; i < sb.sectorsPerBlock; i++)
+		if (diskWriteSector (d, blockAddr + i, zeros) < 0) return -1;
+	return 0;
+}
+
+//Aloca um bloco livre: procura o primeiro bit 0 no bitmap, marca como 1
+//e zera o bloco. Retorna o setor inicial do bloco ou -1 (disco cheio).
+static int allocBlock (Disk *d) {
+	unsigned char sector[DISK_SECTORDATASIZE];
+	for (unsigned int n = 0; n < sb.numBlocks; n++) {
+		unsigned int s    = n / BITS_PER_SECTOR;           // setor do bitmap
+		unsigned int byte = (n / 8) % DISK_SECTORDATASIZE; // byte no setor
+		unsigned int bit  = n % 8;                         // bit no byte
+
+		if (n % BITS_PER_SECTOR == 0)  // comecou um setor novo do bitmap
+			if (diskReadSector (d, sb.bitmapStart + s, sector) < 0) return -1;
+
+		if ((sector[byte] & (1 << bit)) == 0) {            // bloco livre?
+			sector[byte] |= (1 << bit);                    // marca ocupado
+			if (diskWriteSector (d, sb.bitmapStart + s, sector) < 0) return -1;
+			unsigned int addr = sb.dataStart + n * sb.sectorsPerBlock;
+			if (zeroBlock (d, addr) < 0) return -1;
+			return addr;
+		}
+	}
+	return -1;
+}
+
+//Libera um bloco: zera seu bit no bitmap. Recebe o setor inicial do
+//bloco (o mesmo valor que allocBlock retornou). Retorna 0 ou -1.
+static int freeBlock (Disk *d, unsigned int blockAddr) {
+	unsigned char sector[DISK_SECTORDATASIZE];
+	if (blockAddr < sb.dataStart) return -1;
+	unsigned int n = (blockAddr - sb.dataStart) / sb.sectorsPerBlock;
+	if (n >= sb.numBlocks) return -1;
+
+	unsigned int s    = n / BITS_PER_SECTOR;
+	unsigned int byte = (n / 8) % DISK_SECTORDATASIZE;
+	unsigned int bit  = n % 8;
+
+	if (diskReadSector (d, sb.bitmapStart + s, sector) < 0) return -1;
+	sector[byte] &= ~(1 << bit);                           // marca livre
+	return diskWriteSector (d, sb.bitmapStart + s, sector);
+}
+
+//Retorna o numero de um i-node livre (2 a MYFS_NUM_INODES) ou -1 se nao
+//houver. Usa a funcao da API. Pela regra do grupo, quem chama deve logo
+//adicionar um bloco ao i-node, senao ele continua parecendo livre.
+static int allocInode (Disk *d) {
+	unsigned int n = inodeFindFreeInode (MYFS_ROOT_INODE + 1, d);
+	if (n == 0 || n > sb.numInodes) return -1;
+	return n;
+}
+
+//Acha uma posicao livre na tabela de arquivos abertos.
+//Retorna o fd (posicao + 1) ou -1 se a tabela estiver cheia.
+static int getFreeFd (void) {
+	for (int i = 0; i < MAX_FDS; i++)
+		if (!fdTable[i].used) return i + 1;
+	return -1;
+}
+
+//Retorna a posicao da tabela correspondente a um fd, ou NULL se o fd
+//for invalido ou nao estiver aberto. Use em todas as funcoes que recebem fd.
+static FileDesc* getFd (int fd) {
+	if (fd < 1 || fd > MAX_FDS) return NULL;
+	if (!fdTable[fd - 1].used) return NULL;
+	return &fdTable[fd - 1];
+}
+
+//Fecha um fd: salva e libera o i-node e marca a posicao como livre.
+//isDir diz se esperamos um diretorio (1) ou arquivo (0). Retorna 0 ou -1.
+static int closeFd (int fd, int isDir) {
+	FileDesc *f = getFd (fd);
+	if (f == NULL || f->isDir != isDir) return -1;
+	inodeSave (f->inode);
+	free (f->inode);
+	f->used = 0;
+	f->inode = NULL;
+	return 0;
+}
 
 //Funcao para verificacao se o sistema de arquivos está ocioso, ou seja,
 //se nao ha quisquer descritores de arquivos em uso atualmente. Retorna
 //um positivo se ocioso ou, caso contrario, 0.
 int myFSIsIdle (Disk *d) {
-	return 0;
+	for (int i = 0; i < MAX_FDS; i++)
+		if (fdTable[i].used && fdTable[i].disk == d)
+			return 0;   // ha arquivo/diretorio aberto neste disco
+	return 1;           // ocioso
 }
 
 //Funcao para formatacao de um disco com o novo sistema de arquivos
@@ -32,7 +216,62 @@ int myFSIsIdle (Disk *d) {
 //blocos disponiveis no disco, se formatado com sucesso. Caso contrario,
 //retorna -1.
 int myFSFormat (Disk *d, unsigned int blockSize) {
-	return -1;
+	if (blockSize == 0 || blockSize % DISK_SECTORDATASIZE != 0) return -1;
+
+	// 1. Calcular o layout e preencher o superbloco em memoria
+	unsigned int totalSectors = diskGetNumSectors (d);
+	unsigned int inodeSectors = MYFS_NUM_INODES / inodeNumInodesPerSector (); // 32
+
+	sb.magic           = MYFS_MAGIC;
+	sb.blockSize       = blockSize;
+	sb.sectorsPerBlock = blockSize / DISK_SECTORDATASIZE;
+	sb.numInodes       = MYFS_NUM_INODES;
+	sb.bitmapStart     = inodeAreaBeginSector () + inodeSectors;          // 34
+
+	// Bitmap com tamanho para o maximo de blocos que caberiam no disco
+	// inteiro (arredondado para cima). Sobra um pouco, mas nunca falta.
+	unsigned int maxBlocks = totalSectors / sb.sectorsPerBlock;
+	// divisao arredondando para cima: 4097 blocos precisam de 2 setores
+	sb.bitmapSectors = (maxBlocks + BITS_PER_SECTOR - 1) / BITS_PER_SECTOR;
+
+	sb.dataStart = sb.bitmapStart + sb.bitmapSectors;
+	if (sb.dataStart + sb.sectorsPerBlock > totalSectors) return -1; // disco pequeno
+	sb.numBlocks = (totalSectors - sb.dataStart) / sb.sectorsPerBlock;
+
+	// 2. Gravar o superbloco no setor 0
+	if (sbSave (d) < 0) return -1;
+
+	// 3. Zerar o bitmap: todos os blocos comecam livres
+	unsigned char zeros[DISK_SECTORDATASIZE];
+	memset (zeros, 0, DISK_SECTORDATASIZE);
+	for (unsigned int i = 0; i < sb.bitmapSectors; i++)
+		if (diskWriteSector (d, sb.bitmapStart + i, zeros) < 0) return -1;
+
+	// 4. Criar os i-nodes vazios, numerados de 1 a MYFS_NUM_INODES
+	for (unsigned int i = 1; i <= MYFS_NUM_INODES; i++) {
+		Inode *inode = inodeCreate (i, d);
+		if (inode == NULL) return -1;
+		free (inode);
+	}
+
+	// 5. Diretorio raiz: i-node 1, tipo diretorio, ja com 1 bloco
+	Inode *root = inodeLoad (MYFS_ROOT_INODE, d);
+	if (root == NULL) return -1;
+	inodeSetFileType (root, FILETYPE_DIR);
+	inodeSetRefCount (root, 1);
+	int block = allocBlock (d);
+	if (block == -1) {
+		free (root);
+		return -1;
+	}
+	if (inodeAddBlock (root, block) < 0) {   // AddBlock ja salva o i-node
+		free (root);
+		return -1;
+	}
+	free (root);
+
+	// 6. Blocos disponiveis = total - 1 (o do diretorio raiz)
+	return sb.numBlocks - 1;
 }
 
 //Funcao para montagem/desmontagem do sistema de arquivos, se possível.
@@ -41,6 +280,15 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
 //de gravacao devem ser persistidos no disco. Retorna um positivo se a
 //montagem ou desmontagem foi bem sucedida ou, caso contrario, 0.
 int myFSxMount (Disk *d, int x) {
+	if (x == 1) {                         // MONTAR
+		if (sbLoad (d) < 0) return 0;
+		if (sb.magic != MYFS_MAGIC) return 0; // disco nao e' do myFS
+		return 1;
+	}
+	if (x == 0) {                         // DESMONTAR
+		// Nada pendente: superbloco nao muda e o bitmap e' gravado na hora
+		return 1;
+	}
 	return 0;
 }
 
@@ -75,7 +323,7 @@ int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
 //Funcao para fechar um arquivo, a partir de um descritor de arquivo
 //existente. Retorna 0 caso bem sucedido, ou -1 caso contrario
 int myFSClose (int fd) {
-	return -1;
+	return closeFd (fd, 0);
 }
 
 //Funcao para abertura de um diretorio, a partir do caminho
@@ -116,13 +364,29 @@ int myFSUnlink (int fd, const char *filename) {
 //Funcao para fechar um diretorio, identificado por um descritor de
 //arquivo existente. Retorna 0 caso bem sucedido, ou -1 caso contrario.	
 int myFSCloseDir (int fd) {
-	return -1;
+	return closeFd (fd, 1);
 }
 
 //Funcao para instalar seu sistema de arquivos no S.O., registrando-o junto
 //ao virtual FS (vfs). Retorna um identificador unico (slot), caso
 //o sistema de arquivos tenha sido registrado com sucesso.
 //Caso contrario, retorna -1
+
 int installMyFS (void) {
-	return -1;
+	myFSInfo.fsid = 1;            // número que vocês vão digitar no simulador
+	myFSInfo.fsname = "myFS";
+	myFSInfo.isidleFn   = myFSIsIdle;
+	myFSInfo.formatFn   = myFSFormat;
+	myFSInfo.xMountFn   = myFSxMount;
+	myFSInfo.openFn     = myFSOpen;
+	myFSInfo.readFn     = myFSRead;
+	myFSInfo.writeFn    = myFSWrite;
+	myFSInfo.closeFn    = myFSClose;
+	myFSInfo.opendirFn  = myFSOpenDir;
+	myFSInfo.readdirFn  = myFSReadDir;
+	myFSInfo.linkFn     = myFSLink;
+	myFSInfo.unlinkFn   = myFSUnlink;
+	myFSInfo.closedirFn = myFSCloseDir;
+
+	return vfsRegisterFS(&myFSInfo);   // 0 = sucesso, -1 = erro
 }
