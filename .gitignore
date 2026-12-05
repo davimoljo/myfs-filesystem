@@ -1,0 +1,6 @@
+myfs
+myfs.exe
+*.o
+*.disk
+.DS_Store
+__MACOSX/
