@@ -327,15 +327,19 @@ int myFSClose (int fd) {
 }
 
 //Procura uma entrada com `name` no diretorio `dir`.
-//Se encontrar, grava o inumber em *outInum e retorna 1.
+//Se encontrar, grava o inumber em *outInum, o slot em *outFoundSec/*outFoundOff
+//(se nao-nulos) e retorna 1.
 //Se nao encontrar, retorna 0 (e, se outFreeSec/outFreeOff forem nao-nulos,
 //devolve neles o primeiro slot vazio encontrado, ou *outFreeSec = 0 se cheio).
 //Retorna -1 em erro de leitura.
 static int dirFindEntry (Disk *d, Inode *dir, const char *name,
                          unsigned int *outInum,
+                         unsigned int *outFoundSec, unsigned int *outFoundOff,
                          unsigned int *outFreeSec, unsigned int *outFreeOff) {
-	if (outFreeSec) *outFreeSec = 0;
-	if (outFreeOff) *outFreeOff = 0;
+	if (outFoundSec) *outFoundSec = 0;
+	if (outFoundOff) *outFoundOff = 0;
+	if (outFreeSec)  *outFreeSec  = 0;
+	if (outFreeOff)  *outFreeOff  = 0;
 
 	unsigned char sector[DISK_SECTORDATASIZE];
 	for (unsigned int blockNum = 0; ; blockNum++) {
@@ -362,7 +366,9 @@ static int dirFindEntry (Disk *d, Inode *dir, const char *name,
 					continue;
 				}
 				if (strcmp ((char *)&sector[off + 4], name) == 0) {
-					if (outInum) *outInum = entryInum;
+					if (outInum)     *outInum     = entryInum;
+					if (outFoundSec) *outFoundSec = secAddr;
+					if (outFoundOff) *outFoundOff = off;
 					return 1;
 				}
 			}
@@ -421,7 +427,7 @@ int myFSOpenDir (Disk *d, const char *path) {
 		}
 
 		unsigned int foundInum = 0, freeSec = 0, freeOff = 0;
-		int found = dirFindEntry (d, curr, token, &foundInum, &freeSec, &freeOff);
+		int found = dirFindEntry (d, curr, token, &foundInum, NULL, NULL, &freeSec, &freeOff);
 		if (found < 0) {
 			free (pathCopy);
 			free (curr);
@@ -554,7 +560,44 @@ int myFSReadDir (int fd, char *filename, unsigned int *inumber) {
 //por filename e apontara' para o numero de i-node indicado por inumber.
 //Retorna 0 caso bem sucedido, ou -1 caso contrario.
 int myFSLink (int fd, const char *filename, unsigned int inumber) {
-	return -1;
+	FileDesc *f = getFd (fd);
+	if (f == NULL || !f->isDir || filename == NULL || filename[0] == '\0' ||
+	    strlen (filename) > MYFS_MAX_NAME || inumber < 1 || inumber > sb.numInodes)
+		return -1;
+
+	Inode *target = inodeLoad (inumber, f->disk);
+	if (target == NULL || inodeGetBlockAddr (target, 0) == 0) {
+		free (target);
+		return -1;
+	}
+
+	unsigned int freeSec = 0, freeOff = 0;
+	int found = dirFindEntry (f->disk, f->inode, filename, NULL, NULL, NULL, &freeSec, &freeOff);
+	if (found != 0) { // ja existe entrada com esse nome (1) ou erro de leitura (-1)
+		free (target);
+		return -1;
+	}
+
+	if (freeSec == 0) {
+		int newBlk = allocBlock (f->disk);
+		if (newBlk < 0 || inodeAddBlock (f->inode, (unsigned int)newBlk) < 0) {
+			if (newBlk >= 0) freeBlock (f->disk, (unsigned int)newBlk);
+			free (target);
+			return -1;
+		}
+		freeSec = (unsigned int)newBlk;
+		freeOff = 0;
+	}
+
+	if (dirWriteSlot (f->disk, freeSec, freeOff, inumber, filename) < 0) {
+		free (target);
+		return -1;
+	}
+
+	inodeSetRefCount (target, inodeGetRefCount (target) + 1);
+	int ret = inodeSave (target);
+	free (target);
+	return (ret < 0) ? -1 : 0;
 }
 
 //Funcao para remover uma entrada existente em um diretorio, 
@@ -562,7 +605,51 @@ int myFSLink (int fd, const char *filename, unsigned int inumber) {
 //identificada pelo nome indicado em filename. Retorna 0 caso bem
 //sucedido, ou -1 caso contrario.
 int myFSUnlink (int fd, const char *filename) {
-	return -1;
+	FileDesc *f = getFd (fd);
+	if (f == NULL || !f->isDir || filename == NULL || filename[0] == '\0')
+		return -1;
+
+	unsigned int targetInum = 0, foundSec = 0, foundOff = 0;
+	int found = dirFindEntry (f->disk, f->inode, filename,
+	                          &targetInum, &foundSec, &foundOff, NULL, NULL);
+	if (found <= 0)
+		return -1;
+
+	if (dirWriteSlot (f->disk, foundSec, foundOff, 0, NULL) < 0)
+		return -1;
+
+	Inode *target = inodeLoad (targetInum, f->disk);
+	if (target == NULL)
+		return -1;
+
+	unsigned int ref = inodeGetRefCount (target);
+	if (ref > 0) ref--;
+	inodeSetRefCount (target, ref);
+
+	if (ref == 0) {
+		// Conta extensoes para nao chamar inodeGetBlockAddr alem do fim da cadeia
+		unsigned int extCount = 0;
+		unsigned int nextNum = inodeGetNextNumber (target);
+		while (nextNum != 0) {
+			extCount++;
+			Inode *ext = inodeLoad (nextNum, f->disk);
+			if (ext == NULL) break;
+			nextNum = inodeGetNextNumber (ext);
+			free (ext);
+		}
+		unsigned int maxBlocks = inodeNumBlockAddresses () + extCount * (inodeNumBlockAddresses () + 6);
+		for (unsigned int b = 0; b < maxBlocks; b++) {
+			unsigned int addr = inodeGetBlockAddr (target, b);
+			if (addr == 0) break;
+			freeBlock (f->disk, addr);
+		}
+		inodeClear (target);
+	} else {
+		inodeSave (target);
+	}
+
+	free (target);
+	return 0;
 }
 
 //Funcao para fechar um diretorio, identificado por um descritor de
