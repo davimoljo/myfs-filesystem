@@ -342,7 +342,41 @@ int myFSOpenDir (Disk *d, const char *path) {
 //Retorna 1 se uma entrada foi lida, 0 se fim de diretorio ou -1 caso
 //mal sucedido
 int myFSReadDir (int fd, char *filename, unsigned int *inumber) {
-	return -1;
+	FileDesc *f = getFd (fd);
+	if (f == NULL || !f->isDir || filename == NULL || inumber == NULL)
+		return -1;
+
+	while (1) {
+		unsigned int blockNum       = f->cursor / sb.blockSize;
+		unsigned int offsetInBlock  = f->cursor % sb.blockSize;
+		unsigned int sectorInBlock  = offsetInBlock / DISK_SECTORDATASIZE;
+		unsigned int offsetInSector = offsetInBlock % DISK_SECTORDATASIZE;
+
+		// Evita segfault em inodeGetBlockAddr quando blockNum >= 8 sem extensao
+		if (blockNum >= inodeNumBlockAddresses () && inodeGetNextNumber (f->inode) == 0)
+			return 0;
+
+		unsigned int blockAddr = inodeGetBlockAddr (f->inode, blockNum);
+		if (blockAddr == 0)
+			return 0;
+
+		unsigned char sector[DISK_SECTORDATASIZE];
+		if (diskReadSector (f->disk, blockAddr + sectorInBlock, sector) < 0)
+			return -1;
+
+		unsigned int entryInum;
+		char2ul (&sector[offsetInSector], &entryInum);
+
+		f->cursor += MYFS_DIRENTRY_SIZE;
+
+		if (entryInum == 0)
+			continue;
+
+		*inumber = entryInum;
+		strncpy (filename, (char *)&sector[offsetInSector + 4], MYFS_MAX_NAME);
+		filename[MYFS_MAX_NAME] = '\0';
+		return 1;
+	}
 }
 
 //Funcao para adicionar uma entrada a um diretorio, identificado por um
