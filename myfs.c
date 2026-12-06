@@ -326,12 +326,182 @@ int myFSClose (int fd) {
 	return closeFd (fd, 0);
 }
 
+//Procura uma entrada com `name` no diretorio `dir`.
+//Se encontrar, grava o inumber em *outInum e retorna 1.
+//Se nao encontrar, retorna 0 (e, se outFreeSec/outFreeOff forem nao-nulos,
+//devolve neles o primeiro slot vazio encontrado, ou *outFreeSec = 0 se cheio).
+//Retorna -1 em erro de leitura.
+static int dirFindEntry (Disk *d, Inode *dir, const char *name,
+                         unsigned int *outInum,
+                         unsigned int *outFreeSec, unsigned int *outFreeOff) {
+	if (outFreeSec) *outFreeSec = 0;
+	if (outFreeOff) *outFreeOff = 0;
+
+	unsigned char sector[DISK_SECTORDATASIZE];
+	for (unsigned int blockNum = 0; ; blockNum++) {
+		if (blockNum >= inodeNumBlockAddresses () && inodeGetNextNumber (dir) == 0)
+			break;
+		unsigned int blockAddr = inodeGetBlockAddr (dir, blockNum);
+		if (blockAddr == 0)
+			break;
+
+		for (unsigned int s = 0; s < sb.sectorsPerBlock; s++) {
+			unsigned int secAddr = blockAddr + s;
+			if (diskReadSector (d, secAddr, sector) < 0)
+				return -1;
+
+			for (unsigned int off = 0; off < DISK_SECTORDATASIZE; off += MYFS_DIRENTRY_SIZE) {
+				unsigned int entryInum;
+				char2ul (&sector[off], &entryInum);
+
+				if (entryInum == 0) {
+					if (outFreeSec && *outFreeSec == 0) {
+						*outFreeSec = secAddr;
+						*outFreeOff = off;
+					}
+					continue;
+				}
+				if (strcmp ((char *)&sector[off + 4], name) == 0) {
+					if (outInum) *outInum = entryInum;
+					return 1;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+//Grava uma entrada (inumber, name) na posicao (secAddr, off) do disco.
+static int dirWriteSlot (Disk *d, unsigned int secAddr, unsigned int off,
+                         unsigned int inumber, const char *name) {
+	unsigned char sector[DISK_SECTORDATASIZE];
+	if (diskReadSector (d, secAddr, sector) < 0)
+		return -1;
+
+	memset (&sector[off], 0, MYFS_DIRENTRY_SIZE);
+	ul2char (inumber, &sector[off]);
+	if (inumber != 0 && name != NULL) {
+		strncpy ((char *)&sector[off + 4], name, MYFS_MAX_NAME);
+		sector[off + 4 + MYFS_MAX_NAME] = '\0';
+	}
+	return diskWriteSector (d, secAddr, sector);
+}
+
 //Funcao para abertura de um diretorio, a partir do caminho
 //especificado em path, no disco indicado por d, no modo Read/Write,
 //criando o diretorio se nao existir. Retorna um descritor de arquivo,
 //em caso de sucesso. Retorna -1, caso contrario.
 int myFSOpenDir (Disk *d, const char *path) {
-	return -1;
+	if (d == NULL || path == NULL || path[0] != '/')
+		return -1;
+
+	int fd = getFreeFd ();
+	if (fd < 0)
+		return -1;
+
+	Inode *curr = inodeLoad (MYFS_ROOT_INODE, d);
+	if (curr == NULL || inodeGetFileType (curr) != FILETYPE_DIR) {
+		free (curr);
+		return -1;
+	}
+
+	char *pathCopy = malloc (strlen (path) + 1);
+	if (pathCopy == NULL) {
+		free (curr);
+		return -1;
+	}
+	strcpy (pathCopy, path);
+
+	char *token = strtok (pathCopy, "/");
+	while (token != NULL) {
+		if (strlen (token) > MYFS_MAX_NAME) {
+			free (pathCopy);
+			free (curr);
+			return -1;
+		}
+
+		unsigned int foundInum = 0, freeSec = 0, freeOff = 0;
+		int found = dirFindEntry (d, curr, token, &foundInum, &freeSec, &freeOff);
+		if (found < 0) {
+			free (pathCopy);
+			free (curr);
+			return -1;
+		}
+
+		if (found == 1) {
+			Inode *next = inodeLoad (foundInum, d);
+			free (curr);
+			if (next == NULL || inodeGetFileType (next) != FILETYPE_DIR) {
+				free (next);
+				free (pathCopy);
+				return -1;
+			}
+			curr = next;
+		} else {
+			// Subdiretorio nao existe: cria i-node e bloco para ele
+			int newInum = allocInode (d);
+			int newBlk  = (newInum > 0) ? allocBlock (d) : -1;
+			if (newInum < 0 || newBlk < 0) {
+				if (newBlk >= 0) freeBlock (d, (unsigned int)newBlk);
+				free (pathCopy);
+				free (curr);
+				return -1;
+			}
+
+			Inode *newDir = inodeLoad ((unsigned int)newInum, d);
+			if (newDir == NULL) {
+				freeBlock (d, (unsigned int)newBlk);
+				free (pathCopy);
+				free (curr);
+				return -1;
+			}
+			inodeSetFileType (newDir, FILETYPE_DIR);
+			inodeSetRefCount (newDir, 1);
+			if (inodeAddBlock (newDir, (unsigned int)newBlk) < 0) {
+				freeBlock (d, (unsigned int)newBlk);
+				free (newDir);
+				free (pathCopy);
+				free (curr);
+				return -1;
+			}
+
+			// Adiciona a entrada no diretorio pai (curr)
+			if (freeSec == 0) {
+				int dirBlk = allocBlock (d);
+				if (dirBlk < 0 || inodeAddBlock (curr, (unsigned int)dirBlk) < 0) {
+					if (dirBlk >= 0) freeBlock (d, (unsigned int)dirBlk);
+					freeBlock (d, (unsigned int)newBlk);
+					inodeClear (newDir);
+					free (newDir);
+					free (pathCopy);
+					free (curr);
+					return -1;
+				}
+				freeSec = (unsigned int)dirBlk;
+				freeOff = 0;
+			}
+
+			if (dirWriteSlot (d, freeSec, freeOff, (unsigned int)newInum, token) < 0) {
+				free (newDir);
+				free (pathCopy);
+				free (curr);
+				return -1;
+			}
+
+			free (curr);
+			curr = newDir;
+		}
+
+		token = strtok (NULL, "/");
+	}
+
+	free (pathCopy);
+	fdTable[fd - 1].used   = 1;
+	fdTable[fd - 1].isDir  = 1;
+	fdTable[fd - 1].disk   = d;
+	fdTable[fd - 1].inode  = curr;
+	fdTable[fd - 1].cursor = 0;
+	return fd;
 }
 
 //Funcao para a leitura de um diretorio, identificado por um descritor
