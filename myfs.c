@@ -79,6 +79,13 @@ static SuperBlock sb;             // superbloco do disco montado
 static FileDesc fdTable[MAX_FDS]; // tabela de arquivos abertos
 static FSInfo myFSInfo;           // registro do myFS no VFS
 
+static int dirFindEntry (Disk *d, Inode *dir, const char *name,
+                         unsigned int *outInum,
+                         unsigned int *outFoundSec, unsigned int *outFoundOff,
+                         unsigned int *outFreeSec, unsigned int *outFreeOff);
+static int dirWriteSlot (Disk *d, unsigned int secAddr, unsigned int off,
+                         unsigned int inumber, const char *name);
+
 /* ===================== PARTE A — AUXILIARES ===================== */
 
 #define BITS_PER_SECTOR (DISK_SECTORDATASIZE * 8)  // 4096 blocos por setor de bitmap
@@ -297,9 +304,124 @@ int myFSxMount (Disk *d, int x) {
 //criando o arquivo se nao existir. Retorna um descritor de arquivo,
 //em caso de sucesso. Retorna -1, caso contrario.
 int myFSOpen (Disk *d, const char *path) {
-	return -1;
+    if (d == NULL || path == NULL || path[0] != '/')
+        return -1;
+
+    const char *name = strrchr (path, '/') + 1;
+    if (name[0] == '\0' || strlen (name) > MYFS_MAX_NAME)
+        return -1;
+
+    Inode *root = inodeLoad (MYFS_ROOT_INODE, d);
+    if (root == NULL || inodeGetFileType (root) != FILETYPE_DIR) {
+        free (root);
+        return -1;
+    }
+
+    unsigned int inumber = 0;
+    unsigned int freeSec = 0;
+    unsigned int freeOff = 0;
+
+    int found = dirFindEntry (d, root, name, &inumber,
+                              NULL, NULL, &freeSec, &freeOff);
+
+    if (found < 0) {
+        free (root);
+        return -1;
+    }
+
+    Inode *file = NULL;
+
+    if (found == 1) {
+        file = inodeLoad (inumber, d);
+
+        if (file == NULL ||
+            inodeGetFileType (file) != FILETYPE_REGULAR ||
+            inodeGetBlockAddr (file, 0) == 0) {
+            free (file);
+            free (root);
+            return -1;
+        }
+    } else {
+        int newInum = allocInode (d);
+        int newBlock = (newInum > 0) ? allocBlock (d) : -1;
+
+        if (newInum < 0 || newBlock < 0) {
+            if (newBlock >= 0)
+                freeBlock (d, (unsigned int)newBlock);
+            free (root);
+            return -1;
+        }
+
+        file = inodeLoad ((unsigned int)newInum, d);
+
+        if (file == NULL) {
+            freeBlock (d, (unsigned int)newBlock);
+            free (root);
+            return -1;
+        }
+
+        inodeSetFileType (file, FILETYPE_REGULAR);
+        inodeSetFileSize (file, 0);
+        inodeSetRefCount (file, 1);
+
+        if (inodeAddBlock (file, (unsigned int)newBlock) < 0) {
+            freeBlock (d, (unsigned int)newBlock);
+            inodeClear (file);
+            free (file);
+            free (root);
+            return -1;
+        }
+
+        // Se o diretório não tiver slot vazio, aloca mais um bloco.
+        if (freeSec == 0) {
+            int dirBlock = allocBlock (d);
+
+            if (dirBlock < 0 ||
+                inodeAddBlock (root, (unsigned int)dirBlock) < 0) {
+                if (dirBlock >= 0)
+                    freeBlock (d, (unsigned int)dirBlock);
+                freeBlock (d, (unsigned int)newBlock);
+                inodeClear (file);
+                free (file);
+                free (root);
+                return -1;
+            }
+
+            freeSec = (unsigned int)dirBlock;
+            freeOff = 0;
+        }
+
+        if (dirWriteSlot (d, freeSec, freeOff,
+                          (unsigned int)newInum, name) < 0) {
+            freeBlock (d, (unsigned int)newBlock);
+            inodeClear (file);
+            free (file);
+            free (root);
+            return -1;
+        }
+
+        inumber = (unsigned int)newInum;
+    }
+
+    int fd = getFreeFd ();
+
+    if (fd < 0) {
+        free (file);
+        free (root);
+        return -1;
+    }
+
+    fdTable[fd - 1].used   = 1;
+    fdTable[fd - 1].isDir  = 0;
+    fdTable[fd - 1].disk   = d;
+    fdTable[fd - 1].inode  = file;
+    fdTable[fd - 1].cursor = 0;
+
+    free (root);
+    return fd;
 }
-	
+
+
 //Funcao para a leitura de um arquivo, a partir de um descritor de arquivo
 //existente. Os dados devem ser lidos a partir da posicao atual do cursor
 //e copiados para buf. Terao tamanho maximo de nbytes. Ao fim, o cursor
@@ -307,7 +429,52 @@ int myFSOpen (Disk *d, const char *path) {
 //do próximo byte apos o ultimo lido. Retorna o numero de bytes
 //efetivamente lidos em caso de sucesso ou -1, caso contrario.
 int myFSRead (int fd, char *buf, unsigned int nbytes) {
-	return -1;
+	FileDesc *f = getFd (fd);
+	if (f == NULL || f->isDir || buf == NULL)
+		return -1;
+
+	if (nbytes == 0)
+		return 0;
+
+	unsigned int fileSize = inodeGetFileSize (f->inode);
+	if (f->cursor >= fileSize)
+		return 0;
+
+	unsigned int toRead = nbytes;
+	if (toRead > fileSize - f->cursor)
+		toRead = fileSize - f->cursor;
+
+	unsigned int readTotal = 0;
+
+	while (readTotal < toRead) {
+		unsigned int blockNum = f->cursor / sb.blockSize;
+		unsigned int offsetInBlock = f->cursor % sb.blockSize;
+		unsigned int sectorInBlock = offsetInBlock / DISK_SECTORDATASIZE;
+		unsigned int offsetInSector = offsetInBlock % DISK_SECTORDATASIZE;
+
+		if (blockNum >= inodeNumBlockAddresses () && inodeGetNextNumber (f->inode) == 0)
+			break;
+
+		unsigned int blockAddr = inodeGetBlockAddr (f->inode, blockNum);
+		if (blockAddr == 0)
+			break;
+
+		unsigned char sector[DISK_SECTORDATASIZE];
+		if (diskReadSector (f->disk, blockAddr + sectorInBlock, sector) < 0)
+			return -1;
+
+		unsigned int copySize = toRead - readTotal;
+		if (copySize > DISK_SECTORDATASIZE - offsetInSector)
+			copySize = DISK_SECTORDATASIZE - offsetInSector;
+		if (copySize > sb.blockSize - offsetInBlock)
+			copySize = sb.blockSize - offsetInBlock;
+
+		memcpy (buf + readTotal, sector + offsetInSector, copySize);
+		readTotal += copySize;
+		f->cursor += copySize;
+	}
+
+	return (int)readTotal;
 }
 
 //Funcao para a escrita de um arquivo, a partir de um descritor de arquivo
@@ -317,7 +484,72 @@ int myFSRead (int fd, char *buf, unsigned int nbytes) {
 //proximo byte apos o ultimo escrito. Retorna o numero de bytes
 //efetivamente escritos em caso de sucesso ou -1, caso contrario
 int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
-	return -1;
+	FileDesc *f = getFd (fd);
+	if (f == NULL || f->isDir || buf == NULL)
+		return -1;
+
+	if (nbytes == 0)
+		return 0;
+
+	unsigned int written = 0;
+
+	while (written < nbytes) {
+		unsigned int blockNum = f->cursor / sb.blockSize;
+		unsigned int offsetInBlock = f->cursor % sb.blockSize;
+		unsigned int sectorInBlock = offsetInBlock / DISK_SECTORDATASIZE;
+		unsigned int offsetInSector = offsetInBlock % DISK_SECTORDATASIZE;
+
+		unsigned int blockAddr = 0;
+
+		if (blockNum < inodeNumBlockAddresses ()) {
+			blockAddr = inodeGetBlockAddr (f->inode, blockNum);
+		} else if (inodeGetNextNumber (f->inode) != 0) {
+			blockAddr = inodeGetBlockAddr (f->inode, blockNum);
+		}
+
+		if (blockAddr == 0) {
+			int newBlock = allocBlock (f->disk);
+			if (newBlock < 0)
+				break;
+
+			if (inodeAddBlock (f->inode, (unsigned int)newBlock) < 0) {
+				freeBlock (f->disk, (unsigned int)newBlock);
+				return -1;
+			}
+
+			blockAddr = (unsigned int)newBlock;
+		}
+
+		unsigned char sector[DISK_SECTORDATASIZE];
+		if (diskReadSector (f->disk, blockAddr + sectorInBlock, sector) < 0)
+			return -1;
+
+		unsigned int copySize = nbytes - written;
+		if (copySize > DISK_SECTORDATASIZE - offsetInSector)
+			copySize = DISK_SECTORDATASIZE - offsetInSector;
+		if (copySize > sb.blockSize - offsetInBlock)
+			copySize = sb.blockSize - offsetInBlock;
+
+		memcpy (sector + offsetInSector, buf + written, copySize);
+
+		if (diskWriteSector (f->disk, blockAddr + sectorInBlock, sector) < 0)
+			return -1;
+
+		written += copySize;
+		f->cursor += copySize;
+	}
+
+	if (written == 0 && nbytes != 0)
+		return -1;
+
+	unsigned int fileSize = inodeGetFileSize (f->inode);
+	if (f->cursor > fileSize)
+		inodeSetFileSize (f->inode, f->cursor);
+
+	if (inodeSave (f->inode) < 0)
+		return -1;
+
+	return (int)written;
 }
 
 //Funcao para fechar um arquivo, a partir de um descritor de arquivo
