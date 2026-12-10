@@ -212,15 +212,21 @@ static FileDesc* getFd (int fd) {
 	return &fdTable[fd - 1];
 }
 
-//Fecha um fd: salva e libera o i-node e marca a posicao como livre.
+//Fecha um fd: salva o i-node, marca a posicao como livre e libera o i-node
+//se nenhum outro fd estiver apontando para ele.
 //isDir diz se esperamos um diretorio (1) ou arquivo (0). Retorna 0 ou -1.
 static int closeFd (int fd, int isDir) {
 	FileDesc *f = getFd (fd);
 	if (f == NULL || f->isDir != isDir) return -1;
-	inodeSave (f->inode);
-	free (f->inode);
+	Inode *in = f->inode;
+	inodeSave (in);
 	f->used = 0;
 	f->inode = NULL;
+	for (int i = 0; i < MAX_FDS; i++) {
+		if (fdTable[i].used && fdTable[i].inode == in)
+			return 0;
+	}
+	free (in);
 	return 0;
 }
 
@@ -328,6 +334,10 @@ int myFSOpen (Disk *d, const char *path) {
     if (name[0] == '\0' || strlen (name) > MYFS_MAX_NAME)
         return -1;
 
+    int fd = getFreeFd ();
+    if (fd < 0)
+        return -1;
+
     Inode *root = inodeLoad (MYFS_ROOT_INODE, d);
     if (root == NULL || inodeGetFileType (root) != FILETYPE_DIR) {
         free (root);
@@ -349,14 +359,22 @@ int myFSOpen (Disk *d, const char *path) {
     Inode *file = NULL;
 
     if (found == 1) {
-        file = inodeLoad (inumber, d);
-
-        if (file == NULL ||
-            inodeGetFileType (file) != FILETYPE_REGULAR ||
-            inodeGetBlockAddr (file, 0) == 0) {
-            free (file);
-            free (root);
-            return -1;
+        for (int i = 0; i < MAX_FDS; i++) {
+            if (fdTable[i].used && fdTable[i].disk == d &&
+                inodeGetNumber (fdTable[i].inode) == inumber) {
+                file = fdTable[i].inode;
+                break;
+            }
+        }
+        if (file == NULL) {
+            file = inodeLoad (inumber, d);
+            if (file == NULL ||
+                inodeGetFileType (file) != FILETYPE_REGULAR ||
+                inodeGetBlockAddr (file, 0) == 0) {
+                free (file);
+                free (root);
+                return -1;
+            }
         }
     } else {
         int newInum = allocInode (d);
@@ -418,14 +436,6 @@ int myFSOpen (Disk *d, const char *path) {
         }
 
         inumber = (unsigned int)newInum;
-    }
-
-    int fd = getFreeFd ();
-
-    if (fd < 0) {
-        free (file);
-        free (root);
-        return -1;
     }
 
     fdTable[fd - 1].used   = 1;
@@ -523,7 +533,7 @@ int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
 
 			if (inodeAddBlock (f->inode, (unsigned int)newBlock) < 0) {
 				freeBlock (f->disk, (unsigned int)newBlock);
-				return -1;
+				break;
 			}
 
 			blockAddr = (unsigned int)newBlock;
