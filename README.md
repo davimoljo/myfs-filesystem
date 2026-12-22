@@ -4,12 +4,13 @@
 
 **A Unix-style, i-node based file system written from scratch in C, running on a virtual disk.**
 
-[![lang-en](https://img.shields.io/badge/lang-en-blue.svg)](README.md)
-[![lang-pt-br](https://img.shields.io/badge/lang-pt--br-green.svg)](README.pt-BR.md)
+<a href="README.md"><img src="https://img.shields.io/badge/Read%20in-English-1F6FEB?style=for-the-badge" alt="Read in English"></a>
+<a href="README.pt-BR.md"><img src="https://img.shields.io/badge/Ler%20em-Portugu%C3%AAs-2DA44E?style=for-the-badge" alt="Ler em Português"></a>
 
-![C](https://img.shields.io/badge/C-00599C?style=for-the-badge&logo=c&logoColor=white)
-![Linux](https://img.shields.io/badge/Linux%20%2F%20WSL-FCC624?style=for-the-badge&logo=linux&logoColor=black)
-![Status](https://img.shields.io/badge/status-in%20progress-orange?style=for-the-badge)
+<br/><br/>
+
+<img src="https://img.shields.io/badge/C-00599C?style=for-the-badge&logo=c&logoColor=white" alt="C">
+<img src="https://img.shields.io/badge/Linux%20%2F%20WSL-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux / WSL">
 
 </div>
 
